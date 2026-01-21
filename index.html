@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>three.js - 360 video viewer (911x700) + controls</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <style>
+    html, body { margin: 0; padding: 0; }
+    body { touch-action: none; font-family: system-ui, sans-serif; background: #111; color: #ddd; }
+
+    /* fixed viewport */
+    #container {
+      width: 911px;
+      height: 700px;
+      margin: 12px auto 8px auto;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    #container canvas { display: block; }
+
+    /* UI */
+    #ui {
+      width: 911px;
+      margin: 0 auto 10px auto;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      padding: 8px 10px;
+      background: #1a1a1a;
+      border-radius: 8px;
+      box-sizing: border-box;
+    }
+    #btn {
+      padding: 6px 12px;
+      border: 0;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    #scrub { flex: 1; }
+    #time { font-variant-numeric: tabular-nums; min-width: 110px; text-align: right; }
+
+    /* URL bar */
+    #urlbar {
+      width: 911px;
+      margin: 0 auto 12px auto;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      padding: 8px 10px;
+      background: #1a1a1a;
+      border-radius: 8px;
+      box-sizing: border-box;
+    }
+    #urlInput {
+      flex: 1;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid #333;
+      background: #0f0f0f;
+      color: #ddd;
+      outline: none;
+    }
+    #loadBtn {
+      padding: 8px 12px;
+      border: 0;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    #hint {
+      width: 911px;
+      margin: 0 auto;
+      font-size: 12px;
+      color: #aaa;
+      text-align: center;
+      user-select: none;
+    }
+
+    #status {
+      width: 911px;
+      margin: 8px auto 0 auto;
+      font-size: 12px;
+      color: #bbb;
+      text-align: center;
+      min-height: 16px;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="container"></div>
+
+  <div id="urlbar">
+    <input id="urlInput" type="url" placeholder="Paste MP4 URL here (https://...mp4) and press Load or Enter" />
+    <button id="loadBtn" type="button">Load</button>
+  </div>
+
+  <div id="ui">
+    <button id="btn" type="button">Play</button>
+    <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" />
+    <span id="time">0:00 / 0:00</span>
+  </div>
+
+  <div id="hint">Drag to look around. Space = Play/Pause. Use the slider to scrub time. You can also open: viewer.html?url=ENCODED_MP4_URL</div>
+  <div id="status"></div>
+
+  <!-- Hidden video element used as texture -->
+  <video id="video" loop muted playsinline crossorigin="anonymous" style="display:none"></video>
+
+  <!-- CDN importmap (requires running via http(s), not file://) -->
+  <script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+  }
+}
+  </script>
+
+  <script type="module">
+    import * as THREE from "three";
+
+    // Fixed viewport size
+    const WIDTH = 911;
+    const HEIGHT = 700;
+
+    // DOM
+    const container = document.getElementById("container");
+    const video = document.getElementById("video");
+    const btn = document.getElementById("btn");
+    const scrub = document.getElementById("scrub");
+    const time = document.getElementById("time");
+    const urlInput = document.getElementById("urlInput");
+    const loadBtn = document.getElementById("loadBtn");
+    const statusEl = document.getElementById("status");
+
+    // Three.js
+    let camera, scene, renderer;
+    const target = new THREE.Vector3();
+
+    // Look controls (drag)
+    let isUserInteracting = false;
+    let lon = 0, lat = 0;
+    let phi = 0, theta = 0;
+    let onPointerDownPointerX = 0;
+    let onPointerDownPointerY = 0;
+    let onPointerDownLon = 0;
+    let onPointerDownLat = 0;
+
+    // Video texture (created once)
+    let texture;
+
+    init();
+    wireUI();
+    wireUrlLoading();
+
+    // Load from ?url=... if provided
+    const initialUrl = getUrlParam("url");
+    if (initialUrl) {
+      urlInput.value = initialUrl;
+      loadVideoFromUrl(initialUrl);
+    } else {
+      // Optional local fallback: put a file next to html and set it here, or leave empty.
+      // urlInput.value = "./output_Room4_SSR3_sc150_crf10.mp4";
+      // loadVideoFromUrl(urlInput.value);
+    }
+
+    function init() {
+      camera = new THREE.PerspectiveCamera(75, WIDTH / HEIGHT, 0.2, 10);
+      camera.position.set(0, 0, 0);
+
+      scene = new THREE.Scene();
+
+      // More segments helps a bit with polar artifacts; not too heavy.
+      const geometry = new THREE.SphereGeometry(5, 128, 64);
+      geometry.scale(-1, 1, 1); // faces inward
+
+      // Video texture (will update when video plays)
+      texture = new THREE.VideoTexture(video);
+      texture.colorSpace = THREE.SRGBColorSpace;
+
+      const material = new THREE.MeshBasicMaterial({ map: texture });
+      scene.add(new THREE.Mesh(geometry, material));
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setSize(WIDTH, HEIGHT, false);
+      container.appendChild(renderer.domElement);
+
+      renderer.setAnimationLoop(animate);
+
+      // Drag to look around (bind to canvas only)
+      renderer.domElement.addEventListener("pointerdown", onPointerDown);
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerUp);
+
+      // Keep fixed size (but safe to recalc matrices)
+      window.addEventListener("resize", () => {
+        camera.aspect = WIDTH / HEIGHT;
+        camera.updateProjectionMatrix();
+        renderer.setSize(WIDTH, HEIGHT, false);
+      });
+    }
+
+    function wireUI() {
+      const fmt = (s) => {
+        s = Math.max(0, Math.floor(s || 0));
+        const m = Math.floor(s / 60);
+        const sec = String(s % 60).padStart(2, "0");
+        return `${m}:${sec}`;
+      };
+
+      const syncButton = () => {
+        btn.textContent = video.paused ? "Play" : "Pause";
+      };
+
+      btn.addEventListener("click", async () => {
+        if (video.paused) {
+          try { await video.play(); } catch (e) {}
+        } else {
+          video.pause();
+        }
+        syncButton();
+      });
+
+      // Space = play/pause
+      window.addEventListener("keydown", async (e) => {
+        if (e.code !== "Space") return;
+        e.preventDefault();
+        if (video.paused) {
+          try { await video.play(); } catch (e2) {}
+        } else {
+          video.pause();
+        }
+        syncButton();
+      });
+
+      // Metadata => duration
+      video.addEventListener("loadedmetadata", () => {
+        scrub.max = String(video.duration || 1);
+        scrub.value = "0";
+        time.textContent = `${fmt(0)} / ${fmt(video.duration || 0)}`;
+        syncButton();
+      });
+
+      // Keep UI in sync
+      video.addEventListener("timeupdate", () => {
+        if (!scrub.matches(":active")) scrub.value = String(video.currentTime || 0);
+        time.textContent = `${fmt(video.currentTime || 0)} / ${fmt(video.duration || 0)}`;
+      });
+
+      video.addEventListener("play", syncButton);
+      video.addEventListener("pause", syncButton);
+
+      // Scrub
+      scrub.addEventListener("input", () => {
+        video.currentTime = Number(scrub.value);
+      });
+
+      syncButton();
+    }
+
+    function wireUrlLoading() {
+      const onLoad = () => {
+        const url = (urlInput.value || "").trim();
+        if (!url) return;
+        loadVideoFromUrl(url);
+      };
+
+      loadBtn.addEventListener("click", onLoad);
+      urlInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") onLoad();
+      });
+    }
+
+    async function loadVideoFromUrl(url) {
+      setStatus("Loading video…");
+
+      // Reset state
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+
+      // IMPORTANT: for remote URLs, the server must allow CORS, otherwise the video may fail in WebGL.
+      // We'll still try.
+      video.crossOrigin = "anonymous";
+      video.src = url;
+
+      // Some browsers need this to start cleanly after changing src
+      video.currentTime = 0;
+
+      // Try to play (may require user gesture)
+      try {
+        await video.play();
+        setStatus("Playing: " + url);
+      } catch (e) {
+        // Not an error necessarily (autoplay policy). User can press Play.
+        setStatus("Loaded (press Play): " + url);
+      }
+
+      // Force texture refresh on some browsers
+      if (texture) texture.needsUpdate = true;
+
+      // Update URL in address bar (nice for sharing) without reloading
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.set("url", url);
+        history.replaceState(null, "", u.toString());
+      } catch {}
+    }
+
+    function setStatus(msg) {
+      statusEl.textContent = msg || "";
+    }
+
+    function getUrlParam(name) {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        return params.get(name) || "";
+      } catch {
+        return "";
+      }
+    }
+
+    function onPointerDown(event) {
+      isUserInteracting = true;
+
+      onPointerDownPointerX = event.clientX;
+      onPointerDownPointerY = event.clientY;
+
+      onPointerDownLon = lon;
+      onPointerDownLat = lat;
+    }
+
+    function onPointerMove(event) {
+      if (!isUserInteracting) return;
+
+      lon = (onPointerDownPointerX - event.clientX) * 0.1 + onPointerDownLon;
+      lat = (onPointerDownPointerY - event.clientY) * 0.1 + onPointerDownLat;
+    }
+
+    function onPointerUp() {
+      isUserInteracting = false;
+    }
+
+    function animate() {
+      lat = Math.max(-85, Math.min(85, lat));
+      phi = THREE.MathUtils.degToRad(90 - lat);
+      theta = THREE.MathUtils.degToRad(lon);
+
+      target.set(
+        Math.sin(phi) * Math.cos(theta),
+        Math.cos(phi),
+        Math.sin(phi) * Math.sin(theta)
+      );
+
+      camera.lookAt(target);
+      renderer.render(scene, camera);
+    }
+  </script>
+</body>
+</html>
